@@ -11,7 +11,10 @@ import json
 import logging
 import os
 import re
+import smtplib
 import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from urllib.parse import unquote_plus
 
 import boto3
@@ -39,7 +42,17 @@ POSTGRES_URL   = os.getenv("POSTGRES_URL",     "postgresql://admin:admin@postgre
 
 OUTPUT_BUCKET  = "processed-files"
 QUEUE_NAME     = "file-uploads"
-EXCHANGE_NAME  = "minio-events"   # named exchange — RabbitMQ blocks default exchange
+EXCHANGE_NAME  = "minio-events"
+
+SMTP_HOST      = os.getenv("SMTP_HOST",    "mailhog")
+SMTP_PORT      = int(os.getenv("SMTP_PORT", "1025"))
+NOTIFY_FROM    = os.getenv("NOTIFY_FROM",  "pipeline@local.dev")
+NOTIFY_TO      = os.getenv("NOTIFY_TO",    "admin@local.dev")
+
+# Dead Letter Queue — messages land here after MAX_RETRIES failures
+DLQ_NAME       = "file-uploads-dlq"
+DLX_NAME       = "minio-events-dlx"
+MAX_RETRIES    = 3
 
 
 # ── Clients / startup ─────────────────────────────────────────────────────────
@@ -305,13 +318,90 @@ def parse_minio_event(body: bytes):
 
 # ── Message handler ───────────────────────────────────────────────────────────
 
-def handle_message(ch, method, _props, body, s3, pg_conn):
-    log.info("Event received: %s", body.decode()[:300])
+def send_email(subject: str, body: str) -> None:
+    """Send notification email via MailHog (local) or any SMTP server."""
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"]    = NOTIFY_FROM
+        msg["To"]      = NOTIFY_TO
+        msg.attach(MIMEText(body, "plain"))
+
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=5) as smtp:
+            smtp.sendmail(NOTIFY_FROM, [NOTIFY_TO], msg.as_string())
+
+        log.info("Email sent: %s", subject)
+    except Exception as exc:
+        # Never crash the pipeline over a notification failure
+        log.warning("Email failed (non-fatal): %s", exc)
+
+
+def notify_success(filename: str, metadata: dict) -> None:
+    if metadata["file_type"] == "csv":
+        body = (
+            f"File processed successfully.\n\n"
+            f"File:          {filename}\n"
+            f"Type:          CSV\n"
+            f"Rows inserted: {metadata['row_count']}\n"
+            f"Columns:       {metadata['column_count']}\n"
+            f"Table created: {metadata['table_name']}\n"
+            f"Output:        s3://processed-files/{metadata.get('output_filename', '')}\n"
+        )
+        send_email(f"[Pipeline] ✓ CSV processed: {filename}", body)
+    else:
+        body = (
+            f"File processed successfully.\n\n"
+            f"File:        {filename}\n"
+            f"Type:        text\n"
+            f"Word count:  {metadata['word_count']}\n"
+            f"Char count:  {metadata['char_count']}\n"
+            f"Output:      s3://processed-files/result_{filename}\n"
+        )
+        send_email(f"[Pipeline] ✓ File processed: {filename}", body)
+
+
+def notify_failure(filename: str, reason: str, sent_to_dlq: bool) -> None:
+    status = "DEAD LETTER QUEUE" if sent_to_dlq else "retrying"
+    body = (
+        f"File processing failed.\n\n"
+        f"File:   {filename}\n"
+        f"Reason: {reason}\n"
+        f"Status: {status}\n"
+        f"{'Message moved to: file-uploads-dlq' if sent_to_dlq else f'Will retry up to {MAX_RETRIES} times.'}\n"
+    )
+    send_email(f"[Pipeline] {'✗ FAILED → DLQ' if sent_to_dlq else '⚠ Retry'}: {filename}", body)
+
+
+def get_retry_count(properties) -> int:
+    """Read x-retry-count from message headers."""
+    if properties.headers:
+        return int(properties.headers.get("x-retry-count", 0))
+    return 0
+
+
+def republish_for_retry(ch, body: bytes, retry_count: int) -> None:
+    """Re-publish message to main queue with incremented retry counter."""
+    ch.basic_publish(
+        exchange=EXCHANGE_NAME,
+        routing_key=QUEUE_NAME,
+        body=body,
+        properties=pika.BasicProperties(
+            delivery_mode=2,
+            headers={"x-retry-count": retry_count + 1},
+        ),
+    )
+    log.warning("Re-queued for retry %d/%d.", retry_count + 1, MAX_RETRIES)
+
+
+def handle_message(ch, method, properties, body, s3, pg_conn):
+    retry_count = get_retry_count(properties)
+    log.info("Event received (attempt %d/%d): %s", retry_count + 1, MAX_RETRIES, body.decode()[:300])
 
     try:
         result = parse_minio_event(body)
     except (json.JSONDecodeError, KeyError) as exc:
-        log.error("Bad message format: %s", exc)
+        # Malformed message — no point retrying, ack and discard
+        log.error("Bad message format (discarding): %s", exc)
         ch.basic_ack(delivery_tag=method.delivery_tag)
         return
 
@@ -329,13 +419,20 @@ def handle_message(ch, method, _props, body, s3, pg_conn):
         log.info("Downloaded %d bytes.", len(content))
     except ClientError as exc:
         log.error("Download failed: %s", exc)
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+        to_dlq = retry_count >= MAX_RETRIES - 1
+        notify_failure(filename, str(exc), sent_to_dlq=to_dlq)
+        if not to_dlq:
+            republish_for_retry(ch, body, retry_count)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+        else:
+            log.error("Max retries reached — sending to DLQ: %s", DLQ_NAME)
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
         return
 
     # ── Branch: CSV vs text ───────────────────────────────────────────────────
-    is_csv         = filename.lower().endswith(".csv")
+    is_csv          = filename.lower().endswith(".csv")
     output_filename = None
-    metadata       = {}
+    metadata        = {}
 
     try:
         if is_csv:
@@ -344,27 +441,34 @@ def handle_message(ch, method, _props, body, s3, pg_conn):
                 content, filename, s3, pg_conn
             )
             metadata = {
-                "file_type":     "csv",
-                "row_count":     row_count,
-                "column_count":  col_count,
-                "table_name":    table_name,
-                "word_count":    None,
-                "char_count":    None,
+                "file_type":    "csv",
+                "row_count":    row_count,
+                "column_count": col_count,
+                "table_name":   table_name,
+                "word_count":   None,
+                "char_count":   None,
             }
         else:
             log.info("Detected text — uppercasing.")
             output_filename, word_count, char_count = process_text(content, filename, s3)
             metadata = {
-                "file_type":  "text",
-                "word_count": word_count,
-                "char_count": char_count,
-                "row_count":  None,
+                "file_type":    "text",
+                "word_count":   word_count,
+                "char_count":   char_count,
+                "row_count":    None,
                 "column_count": None,
-                "table_name": None,
+                "table_name":   None,
             }
     except Exception as exc:
         log.error("Processing failed: %s", exc)
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+        to_dlq = retry_count >= MAX_RETRIES - 1
+        notify_failure(filename, str(exc), sent_to_dlq=to_dlq)
+        if not to_dlq:
+            republish_for_retry(ch, body, retry_count)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+        else:
+            log.error("Max retries reached — sending to DLQ: %s", DLQ_NAME)
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
         return
 
     # ── Save metadata ─────────────────────────────────────────────────────────
@@ -395,6 +499,9 @@ def handle_message(ch, method, _props, body, s3, pg_conn):
     ch.basic_ack(delivery_tag=method.delivery_tag)
     log.info("Done: %s", filename)
 
+    metadata["output_filename"] = output_filename
+    notify_success(filename, metadata)
+
     if is_csv:
         log.info(
             "Query data: SELECT * FROM \"%s\" LIMIT 10;",
@@ -416,14 +523,36 @@ def main():
             mq_conn = wait_for_rabbitmq()
             channel = mq_conn.channel()
 
-            # Declare exchange MinIO publishes to
+            # ── Main exchange (MinIO publishes here) ──────────────────────────
             channel.exchange_declare(
                 exchange=EXCHANGE_NAME,
                 exchange_type="direct",
                 durable=True,
             )
-            # Declare queue and bind it to the exchange with routing key
-            channel.queue_declare(queue=QUEUE_NAME, durable=True)
+
+            # ── Dead Letter Exchange + DLQ ─────────────────────────────────────
+            # Messages nack'd after MAX_RETRIES automatically route here
+            channel.exchange_declare(
+                exchange=DLX_NAME,
+                exchange_type="direct",
+                durable=True,
+            )
+            channel.queue_declare(queue=DLQ_NAME, durable=True)
+            channel.queue_bind(
+                queue=DLQ_NAME,
+                exchange=DLX_NAME,
+                routing_key=DLQ_NAME,
+            )
+
+            # ── Main queue — wired to DLX on permanent failure ────────────────
+            channel.queue_declare(
+                queue=QUEUE_NAME,
+                durable=True,
+                arguments={
+                    "x-dead-letter-exchange":    DLX_NAME,
+                    "x-dead-letter-routing-key": DLQ_NAME,
+                },
+            )
             channel.queue_bind(
                 queue=QUEUE_NAME,
                 exchange=EXCHANGE_NAME,
@@ -433,8 +562,8 @@ def main():
 
             channel.basic_consume(
                 queue=QUEUE_NAME,
-                on_message_callback=lambda ch, method, props, body: handle_message(
-                    ch, method, props, body, s3, pg_conn
+                on_message_callback=lambda ch, method, properties, body: handle_message(
+                    ch, method, properties, body, s3, pg_conn
                 ),
             )
 

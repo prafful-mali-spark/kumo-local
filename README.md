@@ -1,6 +1,6 @@
-# Local AWS Data Pipeline
+# Local Serverless Data Pipeline
 
-Fully local AWS-equivalent event-driven data pipeline. No AWS account needed.
+Fully local AWS-equivalent **two-phase event-driven** data pipeline. No AWS account needed.
 
 ---
 
@@ -9,242 +9,291 @@ Fully local AWS-equivalent event-driven data pipeline. No AWS account needed.
 | Local Service | AWS Equivalent | Role |
 |---|---|---|
 | MinIO | Amazon S3 | Object / file storage |
-| RabbitMQ | Amazon SQS | Message queue |
-| Worker (Python) | AWS Lambda | Event-driven compute |
+| RabbitMQ | Amazon SQS + SNS | Message queue + dead-letter |
+| config-worker | AWS Lambda | Phase 1 — config ingestion |
+| data-worker | AWS Lambda | Phase 2 — data ingestion + validation |
 | PostgreSQL | Amazon RDS | Relational database |
+| MailHog | Amazon SES | Email notifications |
 
 ---
 
-## How the Pipeline Works (Full Flow)
+## Two-Phase Pipeline Architecture
 
 ```
-You drop a file into MinIO (UI or CLI)
-         │
-         ▼
-① MinIO detects ObjectCreated ──────────── automatic, no code needed
-         │
-         ▼
-② MinIO publishes to RabbitMQ ──────────── exchange: minio-events
-         │                                 routing key: file-uploads
-         ▼
-③ Worker consumes message ──────────────── always running, like Lambda
-         │
-         ├─── CSV file? ──────────────────▶ ④ Auto-create PostgreSQL table
-         │                                      from CSV headers
-         │                                  ⑤ Infer column types
-         │                                      (BIGINT / NUMERIC / BOOLEAN /
-         │                                       TIMESTAMP / TEXT)
-         │                                  ⑥ Insert all rows
-         │                                  ⑦ Upload JSON summary → MinIO
-         │                                      processed-files bucket
-         │
-         └─── Text file? ─────────────────▶ ④ Uppercase all content
-                                            ⑤ Count words + characters
-                                            ⑥ Upload result → MinIO
-                                                processed-files bucket
-         │
-         ▼
-⑧ Save metadata row → PostgreSQL processed_files table
-⑨ ACK message → RabbitMQ removes it from queue
+PHASE 1 — Config Ingestion
+─────────────────────────────────────────────────────────
+Upload JSON → configs-bucket
+        │
+        ▼
+MinIO fires ObjectCreated event ──────── PRIMARY AMQP target
+        │                                config-exchange → config-uploads queue
+        ▼
+config-worker consumes message
+        │
+        ├── Validates required keys (config_id, file_prefix, target_table, field_validation)
+        ├── Upserts into validation_configs (PostgreSQL JSONB)
+        └── Sends success/failure email via MailHog
+
+
+PHASE 2 — Data Ingestion
+─────────────────────────────────────────────────────────
+Upload CSV → data-bucket
+        │
+        ▼
+MinIO fires ObjectCreated event ──────── SECONDARY AMQP target
+        │                                ingestion-exchange → ingestion-queue
+        ▼
+data-worker consumes message
+        │
+        ├── Looks up config: WHERE filename ILIKE file_prefix || '%'
+        ├── File-level validation  (required columns, min/max rows)
+        ├── Field-level validation (types, required, allowed_values)
+        │
+        ├── PASS ──▶ CREATE TABLE (auto-schema from config types)
+        │            TRUNCATE + INSERT all rows
+        │            Write audit_log (status=success)
+        │            Send success email
+        │
+        └── FAIL ──▶ Copy file → data-bucket/error/
+                     Write audit_log (status=failed, errors listed)
+                     Send failure email
+
+
+DLQ (both workers)
+─────────────────────────────────────────────────────────
+Message fails MAX_RETRIES (3) times
+        │
+        └──▶ config-uploads-dlq  /  ingestion-dlq
+             (inspect via RabbitMQ UI → localhost:15672)
 ```
 
 ---
 
-## What Is Stored in PostgreSQL
+## Services & Ports
 
-### Table 1: `processed_files` — pipeline metadata (every file)
+| Service | URL | Credentials |
+|---|---|---|
+| MinIO UI | http://localhost:9001 | minioadmin / minioadmin |
+| MinIO API | http://localhost:9000 | minioadmin / minioadmin |
+| RabbitMQ UI | http://localhost:15672 | guest / guest |
+| MailHog UI | http://localhost:8025 | — |
+| PostgreSQL | localhost:5432 | admin / admin / pipeline_db |
 
-Created automatically on worker startup.
+---
 
+## Buckets
+
+| Bucket | Purpose |
+|---|---|
+| `configs-bucket` | Upload JSON config files here (Phase 1 trigger) |
+| `data-bucket` | Upload CSV data files here (Phase 2 trigger) |
+| `processed-files` | Reserved for future use |
+
+---
+
+## PostgreSQL Tables
+
+### `validation_configs` — stores ingested configs
 | Column | Type | Description |
 |---|---|---|
-| `id` | SERIAL | Auto-increment primary key |
-| `original_filename` | TEXT | Name of the uploaded file |
-| `input_bucket` | TEXT | Source MinIO bucket (`raw-uploads`) |
-| `output_bucket` | TEXT | Result MinIO bucket (`processed-files`) |
-| `output_filename` | TEXT | Name of result file in processed-files |
-| `file_type` | TEXT | `csv` or `text` |
-| `row_count` | INT | CSV only — number of data rows |
-| `column_count` | INT | CSV only — number of columns |
-| `table_name` | TEXT | CSV only — auto-created table name |
-| `word_count` | INT | Text only — word count |
-| `char_count` | INT | Text only — character count |
-| `processed_at` | TIMESTAMP | When processing completed |
+| id | SERIAL | PK |
+| config_id | TEXT UNIQUE | Identifier (e.g. `transactions`) |
+| file_prefix | TEXT | Prefix matched against CSV filename |
+| target_table | TEXT | Table to create/populate |
+| config | JSONB | Full config JSON |
+| created_at | TIMESTAMP | First ingested |
+| updated_at | TIMESTAMP | Last updated |
 
-### Table 2: `<filename>` — auto-created per CSV upload
+### `<target_table>` — auto-created per config (e.g. `transactions`)
+Column types come from `field_validation` in the config. Unknown columns are type-inferred (BOOLEAN → BIGINT → NUMERIC → TIMESTAMP → TEXT).
 
-Each CSV upload creates its own table named after the file (e.g. `demotransactions_202605191332`).
-
-- Column names taken directly from CSV headers
-- Types inferred automatically from all values:
-
-| Inferred Type | Rule |
-|---|---|
-| `BOOLEAN` | All values are `true` or `false` |
-| `BIGINT` | All values are whole numbers |
-| `NUMERIC` | All values are decimals |
-| `TIMESTAMP` | All values match `YYYY-MM-DD HH:MM` pattern |
-| `TEXT` | Everything else (default) |
-
-Example — `demotransactions_202605191332.csv` creates table with 116 columns:
-```
-id              → BIGINT
-amount          → NUMERIC
-created_at      → TIMESTAMP
-transmitted     → BOOLEAN
-aasm_state      → TEXT
-...116 total columns, 100 rows
-```
-
----
-
-## Quick Start
-
-```bash
-# 1. Start all services
-cd local-pipeline
-docker-compose up --build
-
-# Wait until worker log shows:
-#   Waiting for MinIO events on queue 'file-uploads'…
-
-# 2. Upload a file (three options — pick any one)
-
-# Option A — MinIO Web UI (easiest, no script needed)
-#   Open http://localhost:9001 → login minioadmin/minioadmin
-#   Click raw-uploads → Upload → drag & drop your file
-
-# Option B — uploader script
-source .venv/bin/activate   # first time: python3 -m venv .venv && pip install -r uploader/requirements.txt
-python uploader/uploader.py ./myfile.csv
-
-# Option C — AWS CLI
-aws s3 cp myfile.csv s3://raw-uploads/ \
-  --endpoint-url http://localhost:9000 \
-  --no-sign-request
-```
-
----
-
-## Verification Commands
-
-### Check PostgreSQL — pipeline metadata
-
-```bash
-# See all processed files
-docker-compose exec postgres psql -U admin -d pipeline_db \
-  -c "SELECT id, original_filename, file_type, row_count, column_count, table_name, processed_at FROM processed_files;"
-```
-
-### Check PostgreSQL — CSV data table
-
-```bash
-# List all tables in the database
-docker-compose exec postgres psql -U admin -d pipeline_db -c "\dt"
-
-# See auto-created schema (all columns + inferred types)
-docker-compose exec postgres psql -U admin -d pipeline_db \
-  -c "\d demotransactions_202605191332"
-
-# Query the CSV data
-docker-compose exec postgres psql -U admin -d pipeline_db \
-  -c "SELECT id, name, amount, currency, aasm_state, created_at FROM demotransactions_202605191332 LIMIT 10;"
-
-# Count rows
-docker-compose exec postgres psql -U admin -d pipeline_db \
-  -c "SELECT COUNT(*) FROM demotransactions_202605191332;"
-
-# Interactive psql shell
-docker-compose exec postgres psql -U admin -d pipeline_db
-```
-
-### Check MinIO — processed output files
-
-```bash
-# List files in processed-files bucket
-docker-compose exec minio sh -c "
-  mc alias set local http://localhost:9000 minioadmin minioadmin --quiet &&
-  mc ls local/processed-files
-"
-
-# View JSON summary of a processed CSV
-docker-compose exec minio sh -c "
-  mc alias set local http://localhost:9000 minioadmin minioadmin --quiet &&
-  mc cat local/processed-files/result_demotransactions_202605191332.json
-"
-```
-
-### Check RabbitMQ — queue health
-
-```bash
-# Should show: file-uploads | 0 messages | 1 consumer
-docker-compose exec rabbitmq rabbitmqctl list_queues name messages consumers
-```
-
-### Check worker logs
-
-```bash
-docker-compose logs -f worker
-```
-
-### Check all service health
-
-```bash
-docker-compose ps
-# All should be: healthy or running
-# minio-init should be: exited (0)
-```
-
----
-
-## Web UIs
-
-| Service | URL | Login |
+### `audit_log` — one row per CSV processed
+| Column | Type | Description |
 |---|---|---|
-| MinIO Console | http://localhost:9001 | minioadmin / minioadmin |
-| RabbitMQ Management | http://localhost:15672 | guest / guest |
+| id | SERIAL | PK |
+| filename | TEXT | CSV filename |
+| bucket | TEXT | Source bucket |
+| config_id | TEXT | Matched config |
+| target_table | TEXT | Table written to |
+| status | TEXT | `success` or `failed` |
+| rows_inserted | INT | Rows written |
+| validation_errors | TEXT | Errors if failed |
+| error_message | TEXT | Exception if any |
+| processed_at | TIMESTAMP | When processed |
 
 ---
 
-## Service Startup Order
+## Step-by-Step Testing Guide
 
-```
-RabbitMQ (healthy)
-       │
-       ▼
-MinIO (healthy) ── connects to RabbitMQ for AMQP event notifications
-PostgreSQL (healthy)
-       │
-       ▼
-minio-init ── creates buckets + configures event notification → exits 0
-       │
-       ▼
-Worker ── waits for all three services → starts consuming queue
+### 0. Start the stack
+```bash
+cd local-pipeline
+docker compose up --build
+# Wait ~30-60s for all services to be healthy
+# Watch logs:
+docker compose logs -f
 ```
 
 ---
 
-## Tear Down
+### 1. Phase 1 — Upload config
 
 ```bash
-docker-compose down        # stop, keep data (volumes persist)
-docker-compose down -v     # stop + wipe all data (MinIO + Postgres)
+# Via AWS CLI (brew install awscli if needed)
+aws --endpoint-url http://localhost:9000 \
+    --no-sign-request \
+    s3 cp configs/transactions_config.json s3://configs-bucket/transactions_config.json
+```
+
+**OR** via MinIO UI:
+1. Open http://localhost:9001 → login: `minioadmin` / `minioadmin`
+2. Click **configs-bucket** → Upload → select `configs/transactions_config.json`
+
+**Verify config ingested:**
+```bash
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "SELECT config_id, file_prefix, target_table, updated_at FROM validation_configs;"
+```
+Expected: row with `config_id=transactions`, `file_prefix=demotransactions`.
+
+Check email → http://localhost:8025
+
+---
+
+### 2. Phase 2 — Upload CSV
+
+```bash
+aws --endpoint-url http://localhost:9000 \
+    --no-sign-request \
+    s3 cp /path/to/demotransactions_202605191332.csv \
+       s3://data-bucket/demotransactions_202605191332.csv
+```
+
+**OR** via MinIO UI → **data-bucket** → Upload CSV.
+
+**Verify data ingested:**
+```bash
+# Row count
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "SELECT COUNT(*) FROM transactions;"
+
+# Column schema
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "\d transactions"
+
+# Audit log
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "SELECT filename, status, rows_inserted, processed_at FROM audit_log;"
+
+# Sample data
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "SELECT id, name, amount, currency, aasm_state FROM transactions LIMIT 5;"
+```
+Expected: 100 rows in `transactions`, audit_log `status=success`.
+
+Check email → http://localhost:8025
+
+---
+
+### 3. Check validation failures
+
+If a file fails validation it is NOT inserted. Instead:
+- File copied to `data-bucket/error/` in MinIO
+- `audit_log` row has `status=failed`
+- Failure email sent
+
+```bash
+# List error files in MinIO
+aws --endpoint-url http://localhost:9000 --no-sign-request \
+    s3 ls s3://data-bucket/error/
+
+# See what failed and why
+docker exec -it postgres psql -U admin -d pipeline_db \
+  -c "SELECT filename, validation_errors FROM audit_log WHERE status='failed';"
 ```
 
 ---
 
-## Project Structure
+### 4. Check DLQ
 
+Worker crashes on same message 3 times → message lands in DLQ.
+
+1. Open http://localhost:15672 (guest / guest)
+2. **Queues** tab → look for `config-uploads-dlq` or `ingestion-dlq`
+3. Click queue → **Get messages** to inspect payload
+
+---
+
+### 5. Useful commands
+
+```bash
+# Tail worker logs
+docker compose logs -f config-worker
+docker compose logs -f data-worker
+
+# Restart a worker
+docker compose restart data-worker
+
+# Re-wire MinIO events (if minio-init failed earlier)
+docker compose up minio-init
+
+# Full reset — destroys all volumes/data
+docker compose down -v && docker compose up --build
+
+# Open postgres shell
+docker exec -it postgres psql -U admin -d pipeline_db
 ```
-local-pipeline/
-├── docker-compose.yml        # 5 services, health checks, AMQP env vars
-├── worker/
-│   ├── worker.py             # CSV auto-schema + text processing
-│   ├── Dockerfile            # python:3.11-slim
-│   └── requirements.txt
-├── uploader/
-│   ├── uploader.py           # optional CLI upload helper
-│   └── requirements.txt
-└── init/
-    └── init_minio.py         # creates buckets + wires MinIO → RabbitMQ events
+
+---
+
+## Config JSON Format
+
+```json
+{
+  "config_id":    "transactions",
+  "description":  "Optional description",
+  "file_prefix":  "demotransactions",
+  "target_table": "transactions",
+  "file_validation": {
+    "required_columns": ["id", "amount", "currency"],
+    "min_rows": 1,
+    "max_rows": 1000000
+  },
+  "field_validation": {
+    "id":       { "type": "integer",   "required": true },
+    "amount":   { "type": "decimal",   "required": true },
+    "currency": { "type": "string",    "required": true, "allowed_values": ["ngn", "ghs"] },
+    "state":    { "type": "string",    "allowed_values": ["active", "inactive"] },
+    "active":   { "type": "boolean" },
+    "created":  { "type": "timestamp" }
+  }
+}
 ```
+
+**Supported types:** `integer`, `decimal`, `boolean`, `timestamp`, `string`
+
+Columns in CSV **not** listed in `field_validation` get auto-inferred types.
+
+---
+
+## Transactions Config — Field Reference
+
+Key validated fields for `demotransactions*.csv`:
+
+| Field | Type | Required | Allowed Values |
+|---|---|---|---|
+| id | integer | yes | — |
+| name | string | yes | — |
+| amount | decimal | yes | — |
+| currency | string | yes | ngn, ghs, kes, usd, eur, gbp |
+| aasm_state | string | yes | successful, failed, pending, processing, reversed |
+| created_at | timestamp | yes | — |
+| client_id | integer | — | — |
+| fee | decimal | — | — |
+| transmitted | boolean | — | — |
+| suspect | boolean | — | — |
+| reversed | boolean | — | — |
+| account_type | string | — | Bank, Mobile |
+| payment_gateway | string | — | nibsspay, moneywave, fundgate, manual, gaps |
+
+All other columns (116 total) get auto-type-inferred from CSV values.

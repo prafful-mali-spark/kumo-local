@@ -8,15 +8,13 @@ volumes:
 
 services:
 
-  # ── RabbitMQ (local SQS/SNS) ──────────────────────────────────────────────
-  # Must start BEFORE MinIO because MinIO connects to RabbitMQ on startup
-  # for AMQP event notifications
+  # ── RabbitMQ ──────────────────────────────────────────────────────────────
   rabbitmq:
     image: rabbitmq:3-management
     container_name: rabbitmq
     ports:
-      - "5672:5672"    # AMQP
-      - "15672:15672"  # Management UI
+      - "5672:5672"
+      - "15672:15672"
     environment:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest
@@ -29,28 +27,35 @@ services:
       retries: 10
       start_period: 20s
 
-  # ── MinIO (local S3) ──────────────────────────────────────────────────────
-  # AMQP env vars wire MinIO directly to RabbitMQ:
-  # any ObjectCreated event on raw-uploads fires a message to file-uploads queue
+  # ── MinIO ─────────────────────────────────────────────────────────────────
+  # PRIMARY  → configs-bucket → config-worker
+  # SECONDARY → data-bucket   → data-worker
   minio:
     image: minio/minio:latest
     container_name: minio
     command: server /data --console-address ":9001"
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Web UI
+      - "9000:9000"
+      - "9001:9001"
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
-      # AMQP notification target — identifier "PRIMARY" matches ARN used in init_minio.py
-      # Uses named exchange "minio-events" — default exchange blocked by RabbitMQ permissions
+      # PRIMARY — configs-bucket events
       MINIO_NOTIFY_AMQP_ENABLE_PRIMARY: "on"
       MINIO_NOTIFY_AMQP_URL_PRIMARY: "amqp://guest:guest@rabbitmq:5672"
-      MINIO_NOTIFY_AMQP_EXCHANGE_PRIMARY: "minio-events"
-      MINIO_NOTIFY_AMQP_ROUTING_KEY_PRIMARY: "file-uploads"
+      MINIO_NOTIFY_AMQP_EXCHANGE_PRIMARY: "config-exchange"
+      MINIO_NOTIFY_AMQP_ROUTING_KEY_PRIMARY: "config-uploads"
       MINIO_NOTIFY_AMQP_EXCHANGE_TYPE_PRIMARY: "direct"
       MINIO_NOTIFY_AMQP_DELIVERY_MODE_PRIMARY: "2"
       MINIO_NOTIFY_AMQP_DURABLE_PRIMARY: "on"
+      # SECONDARY — data-bucket events
+      MINIO_NOTIFY_AMQP_ENABLE_SECONDARY: "on"
+      MINIO_NOTIFY_AMQP_URL_SECONDARY: "amqp://guest:guest@rabbitmq:5672"
+      MINIO_NOTIFY_AMQP_EXCHANGE_SECONDARY: "ingestion-exchange"
+      MINIO_NOTIFY_AMQP_ROUTING_KEY_SECONDARY: "ingestion-queue"
+      MINIO_NOTIFY_AMQP_EXCHANGE_TYPE_SECONDARY: "direct"
+      MINIO_NOTIFY_AMQP_DELIVERY_MODE_SECONDARY: "2"
+      MINIO_NOTIFY_AMQP_DURABLE_SECONDARY: "on"
     volumes:
       - minio-data:/data
     networks:
@@ -65,7 +70,7 @@ services:
       retries: 5
       start_period: 10s
 
-  # ── PostgreSQL (local RDS) ────────────────────────────────────────────────
+  # ── PostgreSQL ────────────────────────────────────────────────────────────
   postgres:
     image: postgres:16
     container_name: postgres
@@ -86,8 +91,23 @@ services:
       retries: 5
       start_period: 10s
 
-  # ── MinIO bucket + event initializer (one-shot) ───────────────────────────
-  # Creates buckets and wires ObjectCreated events → RabbitMQ queue
+  # ── MailHog (local email / SES) ───────────────────────────────────────────
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: mailhog
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "1025"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # ── MinIO bucket + event initializer ─────────────────────────────────────
   minio-init:
     image: python:3.11-slim
     container_name: minio-init
@@ -107,18 +127,20 @@ services:
       - pipeline-net
     restart: "no"
 
-  # ── Worker (local Lambda) ─────────────────────────────────────────────────
-  worker:
+  # ── Config Worker — Phase 1 (JSON config ingestion) ───────────────────────
+  config-worker:
     build:
-      context: ./worker
+      context: ./worker-config
       dockerfile: Dockerfile
-    container_name: worker
+    container_name: config-worker
     depends_on:
       minio:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      mailhog:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
@@ -128,6 +150,41 @@ services:
       MINIO_SECRET_KEY: minioadmin
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
       POSTGRES_URL: postgresql://admin:admin@postgres:5432/pipeline_db
+      SMTP_HOST: mailhog
+      SMTP_PORT: "1025"
+      NOTIFY_FROM: pipeline@local.dev
+      NOTIFY_TO: admin@local.dev
+    networks:
+      - pipeline-net
+    restart: on-failure
+
+  # ── Data Worker — Phase 2 (CSV ingestion with validation) ─────────────────
+  data-worker:
+    build:
+      context: ./worker-data
+      dockerfile: Dockerfile
+    container_name: data-worker
+    depends_on:
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      mailhog:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      POSTGRES_URL: postgresql://admin:admin@postgres:5432/pipeline_db
+      SMTP_HOST: mailhog
+      SMTP_PORT: "1025"
+      NOTIFY_FROM: pipeline@local.dev
+      NOTIFY_TO: admin@local.dev
     networks:
       - pipeline-net
     restart: on-failure

@@ -1,8 +1,8 @@
 """
 MinIO initializer — runs once at stack startup.
-1. Creates raw-uploads and processed-files buckets
-2. Wires ObjectCreated events on raw-uploads → RabbitMQ queue file-uploads
-   (fully event-driven: no uploader needs to publish manually)
+Creates all buckets and wires two event notification targets:
+  PRIMARY   → configs-bucket  → config-worker
+  SECONDARY → data-bucket     → data-worker
 """
 
 import os
@@ -18,12 +18,11 @@ MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT",  "minio:9000")
 MINIO_ACCESS   = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET   = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 
-BUCKETS       = ["raw-uploads", "processed-files"]
-INPUT_BUCKET  = "raw-uploads"
+BUCKETS = ["configs-bucket", "data-bucket", "processed-files"]
 
-# ARN format: arn:minio:sqs::<IDENTIFIER>:amqp
-# IDENTIFIER must match the suffix in MINIO_NOTIFY_AMQP_ENABLE_<IDENTIFIER>
-AMQP_ARN = "arn:minio:sqs::PRIMARY:amqp"
+# ARN identifiers must match MINIO_NOTIFY_AMQP_ENABLE_<IDENTIFIER> in docker-compose
+CONFIG_ARN    = "arn:minio:sqs::PRIMARY:amqp"
+INGESTION_ARN = "arn:minio:sqs::SECONDARY:amqp"
 
 
 def get_boto3_client():
@@ -38,28 +37,23 @@ def get_boto3_client():
 
 
 def get_minio_client():
-    return Minio(
-        MINIO_ENDPOINT,
-        access_key=MINIO_ACCESS,
-        secret_key=MINIO_SECRET,
-        secure=False,
-    )
+    return Minio(MINIO_ENDPOINT, access_key=MINIO_ACCESS, secret_key=MINIO_SECRET, secure=False)
 
 
-def wait_for_minio(retries: int = 15, delay: int = 3):
+def wait_for_minio(retries=15, delay=3):
     for attempt in range(1, retries + 1):
         try:
-            client = get_boto3_client()
-            client.list_buckets()
-            print(f"[init] MinIO reachable.")
-            return client
+            c = get_boto3_client()
+            c.list_buckets()
+            print("[init] MinIO reachable.")
+            return c
         except Exception as exc:
-            print(f"[init] Waiting for MinIO (attempt {attempt}/{retries}): {exc}")
+            print(f"[init] Waiting for MinIO ({attempt}/{retries}): {exc}")
             time.sleep(delay)
-    raise RuntimeError("MinIO not reachable after retries.")
+    raise RuntimeError("MinIO not reachable.")
 
 
-def ensure_bucket(client, bucket: str) -> None:
+def ensure_bucket(client, bucket):
     try:
         client.head_bucket(Bucket=bucket)
         print(f"[init] Bucket '{bucket}' already exists.")
@@ -71,36 +65,37 @@ def ensure_bucket(client, bucket: str) -> None:
             raise
 
 
-def configure_event_notification() -> None:
-    """
-    Subscribe raw-uploads ObjectCreated events to the AMQP target.
-    MinIO will publish a message to RabbitMQ queue 'file-uploads' on every upload.
-    """
-    mc = get_minio_client()
-
-    config = NotificationConfig(
-        queue_config_list=[
-            QueueConfig(
-                queue=AMQP_ARN,
-                events=["s3:ObjectCreated:*"],
-                config_id="pipeline-event",
-            )
-        ]
+def configure_events(mc: Minio):
+    # configs-bucket → PRIMARY ARN → config-worker
+    mc.set_bucket_notification(
+        "configs-bucket",
+        NotificationConfig(
+            queue_config_list=[
+                QueueConfig(["s3:ObjectCreated:*"], queue=CONFIG_ARN)
+            ]
+        ),
     )
+    print("[init] Event: configs-bucket → PRIMARY (config-worker)")
 
-    mc.set_bucket_notification(INPUT_BUCKET, config)
-    print(f"[init] Event notification configured: {INPUT_BUCKET} → AMQP → file-uploads queue.")
+    # data-bucket → SECONDARY ARN → data-worker
+    mc.set_bucket_notification(
+        "data-bucket",
+        NotificationConfig(
+            queue_config_list=[
+                QueueConfig(["s3:ObjectCreated:*"], queue=INGESTION_ARN)
+            ]
+        ),
+    )
+    print("[init] Event: data-bucket → SECONDARY (data-worker)")
 
 
-def main() -> None:
+def main():
     print("[init] Starting MinIO initializer…")
     client = wait_for_minio()
-
     for bucket in BUCKETS:
         ensure_bucket(client, bucket)
-
-    configure_event_notification()
-    print("[init] Done — pipeline is fully event-driven.")
+    configure_events(get_minio_client())
+    print("[init] Done — both pipeline phases are wired.")
 
 
 if __name__ == "__main__":
