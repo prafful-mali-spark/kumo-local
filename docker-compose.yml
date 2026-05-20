@@ -1,0 +1,133 @@
+networks:
+  pipeline-net:
+    driver: bridge
+
+volumes:
+  minio-data:
+  postgres-data:
+
+services:
+
+  # ── RabbitMQ (local SQS/SNS) ──────────────────────────────────────────────
+  # Must start BEFORE MinIO because MinIO connects to RabbitMQ on startup
+  # for AMQP event notifications
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"    # AMQP
+      - "15672:15672"  # Management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── MinIO (local S3) ──────────────────────────────────────────────────────
+  # AMQP env vars wire MinIO directly to RabbitMQ:
+  # any ObjectCreated event on raw-uploads fires a message to file-uploads queue
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web UI
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      # AMQP notification target — identifier "PRIMARY" matches ARN used in init_minio.py
+      # Uses named exchange "minio-events" — default exchange blocked by RabbitMQ permissions
+      MINIO_NOTIFY_AMQP_ENABLE_PRIMARY: "on"
+      MINIO_NOTIFY_AMQP_URL_PRIMARY: "amqp://guest:guest@rabbitmq:5672"
+      MINIO_NOTIFY_AMQP_EXCHANGE_PRIMARY: "minio-events"
+      MINIO_NOTIFY_AMQP_ROUTING_KEY_PRIMARY: "file-uploads"
+      MINIO_NOTIFY_AMQP_EXCHANGE_TYPE_PRIMARY: "direct"
+      MINIO_NOTIFY_AMQP_DELIVERY_MODE_PRIMARY: "2"
+      MINIO_NOTIFY_AMQP_DURABLE_PRIMARY: "on"
+    volumes:
+      - minio-data:/data
+    networks:
+      - pipeline-net
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── PostgreSQL (local RDS) ────────────────────────────────────────────────
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin
+      POSTGRES_DB: pipeline_db
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d pipeline_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── MinIO bucket + event initializer (one-shot) ───────────────────────────
+  # Creates buckets and wires ObjectCreated events → RabbitMQ queue
+  minio-init:
+    image: python:3.11-slim
+    container_name: minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    volumes:
+      - ./init:/app
+    working_dir: /app
+    command: >
+      bash -c "pip install boto3 minio --quiet && python init_minio.py"
+    networks:
+      - pipeline-net
+    restart: "no"
+
+  # ── Worker (local Lambda) ─────────────────────────────────────────────────
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: worker
+    depends_on:
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      POSTGRES_URL: postgresql://admin:admin@postgres:5432/pipeline_db
+    networks:
+      - pipeline-net
+    restart: on-failure

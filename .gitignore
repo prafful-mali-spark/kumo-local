@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Env / secrets
+.env
+*.env
+.env.*
+
+# macOS
+.DS_Store
+
+# Docker volumes (local data, not code)
+data/
+
+# IDE
+.idea/
+.vscode/
+*.swp
